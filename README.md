@@ -106,7 +106,12 @@ than disappearing:
 - no running tmux sessions
 - tmux missing from a target distro
 
-The guidance window prints the situation and concrete next commands.
+When no tmux sessions can be opened but WSL distro(s) are installed, `tmux-wt`
+opens a small chooser listing every installed distro. Running distros are marked
+`up`; stopped distros are marked `off` and are started when selected. Use
+Up/Down and Enter to choose, or Esc to quit. The selected session opens in the
+same Windows Terminal tab as the chooser. Other guidance windows print the
+situation and concrete next commands.
 
 ## Optional tmux Config
 

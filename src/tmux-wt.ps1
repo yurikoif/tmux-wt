@@ -9,6 +9,7 @@ param(
     [switch] $NewSession,
     [string] $AttachSession,
     [switch] $Refresh,
+    [switch] $ChooseNewSession,
     [switch] $ShowGuidance,
     [string] $GuidanceTitle,
     [string] $GuidanceLinesBase64,
@@ -66,6 +67,14 @@ function Show-GuidanceWindow([string] $Title, [string[]] $Lines) {
     exit 0
 }
 
+function Open-Guidance([string] $Title, [string[]] $Lines) {
+    if ($Print -or $PrintNewSession -or $ListDistros) {
+        Show-Guidance $Title $Lines
+    }
+
+    Show-GuidanceWindow $Title $Lines
+}
+
 function Find-WindowsTerminal {
     if ($WtPath) {
         return $WtPath
@@ -81,7 +90,7 @@ function Find-WindowsTerminal {
         return $cmd.Source
     }
 
-    Show-Guidance "Windows Terminal was not found" @(
+    Open-Guidance "Windows Terminal was not found" @(
         "Install Windows Terminal from Microsoft Store or winget.",
         "",
         "winget install --id Microsoft.WindowsTerminal -e",
@@ -105,7 +114,7 @@ function Clean-WslLine([string] $Line) {
 function Get-InstalledDistros {
     $lines = & $WslPath --list --quiet 2>$null
     if ($LASTEXITCODE -ne 0) {
-        Show-Guidance "WSL is not available" @(
+        Open-Guidance "WSL is not available" @(
             "tmux-wt needs WSL because tmux runs inside Linux.",
             "",
             "Install WSL and a distro, then install tmux in that distro:",
@@ -122,7 +131,7 @@ function Get-InstalledDistros {
 function Get-RunningDistros {
     $lines = & $WslPath --list --running --quiet 2>$null
     if ($LASTEXITCODE -ne 0) {
-        Show-Guidance "WSL is not available" @(
+        Open-Guidance "WSL is not available" @(
             "tmux-wt could not query running WSL distros.",
             "",
             "Check WSL with:",
@@ -136,8 +145,12 @@ function Get-RunningDistros {
 }
 
 function Get-TmuxSessions([string] $DistroName) {
+    $oldErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $lines = & $WslPath -d $DistroName -- tmux list-sessions 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $oldErrorActionPreference
+    if ($exitCode -ne 0) {
         return @()
     }
 
@@ -154,8 +167,12 @@ function Get-TmuxSessions([string] $DistroName) {
 }
 
 function Get-DetachedTmuxSessions([string] $DistroName) {
+    $oldErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $lines = & $WslPath -d $DistroName -- tmux list-sessions 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $oldErrorActionPreference
+    if ($exitCode -ne 0) {
         return @()
     }
 
@@ -218,7 +235,7 @@ function Select-DistroForNewSession {
 
     $running = @(Get-RunningDistros)
     if ($running.Count -eq 0) {
-        Show-Guidance "No running WSL distro" @(
+        Open-Guidance "No running WSL distro" @(
             "Start a WSL distro first, then create a tmux session.",
             "",
             "Example:",
@@ -242,9 +259,13 @@ function Start-NewTmuxSession {
         exit 0
     }
 
-    & $WslPath -d $targetDistro -- tmux new-session -d -s $sessionName
-    if ($LASTEXITCODE -ne 0) {
-        Show-Guidance "Could not create tmux session" @(
+    $oldErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $WslPath -d $targetDistro -- tmux new-session -d -s $sessionName 2>$null
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $oldErrorActionPreference
+    if ($exitCode -ne 0) {
+        Open-Guidance "Could not create tmux session" @(
             "tmux may not be installed in WSL distro '$targetDistro'.",
             "",
             "Install it with:",
@@ -256,6 +277,142 @@ function Start-NewTmuxSession {
 
     & $WslPath -d $targetDistro -- tmux attach-session -t "=$sessionName"
     exit $LASTEXITCODE
+}
+
+function New-TmuxSessionInDistro([string] $DistroName) {
+    $sessionName = New-SessionName
+    $oldErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $WslPath -d $DistroName -- tmux new-session -d -s $sessionName 2>$null
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $oldErrorActionPreference
+    if ($exitCode -ne 0) {
+        Show-Guidance "Could not create tmux session" @(
+            "tmux may not be installed in WSL distro '$DistroName'.",
+            "",
+            "Install it with:",
+            "",
+            "wsl -d $DistroName -- sudo apt update",
+            "wsl -d $DistroName -- sudo apt install tmux"
+        )
+    }
+
+    return $sessionName
+}
+
+function Read-DistroSelection($Distros, $Running) {
+    $selected = 0
+    $top = [Console]::CursorTop
+
+    while ($true) {
+        [Console]::SetCursorPosition(0, $top)
+        for ($i = 0; $i -lt $Distros.Count; $i++) {
+            $state = if ($Running.ContainsKey($Distros[$i])) { "up" } else { "off" }
+            $prefix = if ($i -eq $selected) { "> " } else { "  " }
+            $line = "{0}{1} [{2}]" -f $prefix, $Distros[$i], $state
+            $padding = " " * [Math]::Max(0, [Console]::WindowWidth - $line.Length - 1)
+
+            if ($i -eq $selected) {
+                Write-Host ($line + $padding) -ForegroundColor Black -BackgroundColor Gray
+            } else {
+                Write-Host ($line + $padding)
+            }
+        }
+
+        $hint = "Use Up/Down, Enter to choose, Esc to quit."
+        $padding = " " * [Math]::Max(0, [Console]::WindowWidth - $hint.Length - 1)
+        Write-Host ($hint + $padding)
+
+        $key = [Console]::ReadKey($true)
+        switch ($key.Key) {
+            "UpArrow" {
+                if ($selected -gt 0) {
+                    $selected--
+                } else {
+                    $selected = $Distros.Count - 1
+                }
+            }
+            "DownArrow" {
+                if ($selected -lt ($Distros.Count - 1)) {
+                    $selected++
+                } else {
+                    $selected = 0
+                }
+            }
+            "Enter" {
+                return $Distros[$selected]
+            }
+            "Escape" {
+                exit 0
+            }
+        }
+    }
+}
+
+function Start-DistroChooserForNewSession {
+    $installed = @(
+        if ($Distro -and $Distro.Count -gt 0) {
+            $Distro | Sort-Object
+        } else {
+            Get-InstalledDistros
+        }
+    )
+
+    if ($installed.Count -eq 0) {
+        Show-Guidance "No WSL distros are installed" @(
+            "tmux-wt needs at least one WSL distro with tmux installed.",
+            "",
+            "Install WSL and a distro:",
+            "",
+            "wsl --install",
+            "",
+            "Then install tmux inside the distro:",
+            "",
+            "wsl -d <distro> -- sudo apt update",
+            "wsl -d <distro> -- sudo apt install tmux"
+        )
+    }
+
+    $running = @{}
+    foreach ($d in Get-RunningDistros) {
+        $running[$d] = $true
+    }
+
+    Write-Host ""
+    Write-Host "tmux-wt: create a new tmux session" -ForegroundColor Yellow
+    Write-Host ""
+    $targetDistro = Read-DistroSelection $installed $running
+
+    $sessionName = New-TmuxSessionInDistro $targetDistro
+    & $WslPath -d $targetDistro -- tmux attach-session -t "=$sessionName"
+    exit $LASTEXITCODE
+}
+
+function Show-DistroChooserWindowForNewSession {
+    $scriptPath = Get-LaunchScriptPath
+    $wt = Find-WindowsTerminal
+    $args = New-Object "System.Collections.Generic.List[string]"
+    $args.Add("new-tab")
+    $args.Add("--title")
+    $args.Add("tmux-wt: new session")
+    if ($Profile) {
+        $args.Add("--profile")
+        $args.Add($Profile)
+    }
+    if ($StartDirectory) {
+        $args.Add("--startingDirectory")
+        $args.Add($StartDirectory)
+    }
+    $args.Add("powershell.exe")
+    $args.Add("-NoProfile")
+    $args.Add("-ExecutionPolicy")
+    $args.Add("Bypass")
+    $args.Add("-File")
+    $args.Add($scriptPath)
+    $args.Add("-ChooseNewSession")
+
+    & $wt @args | Out-Null
+    exit 0
 }
 
 function Start-AttachTmuxSession {
@@ -555,6 +712,10 @@ if ($Refresh) {
     Start-RefreshSessions
 }
 
+if ($ChooseNewSession) {
+    Start-DistroChooserForNewSession
+}
+
 if ($NewSession -or $PrintNewSession) {
     Start-NewTmuxSession
 }
@@ -564,9 +725,11 @@ if ($AttachSession) {
 }
 
 $wt = Find-WindowsTerminal
-$installedDistros = @(Get-InstalledDistros)
+$installedDistros = @(
+    Get-InstalledDistros
+)
 if ($installedDistros.Count -eq 0) {
-    Show-Guidance "No WSL distros are installed" @(
+    Open-Guidance "No WSL distros are installed" @(
         "tmux-wt needs at least one WSL distro with tmux installed.",
         "",
         "Install WSL and a distro:",
@@ -580,18 +743,24 @@ if ($installedDistros.Count -eq 0) {
     )
 }
 
-$distros = if ($Distro -and $Distro.Count -gt 0) { @($Distro) } else { @(Get-RunningDistros) }
+$distros = @(
+    if ($Distro -and $Distro.Count -gt 0) {
+        $Distro
+    } else {
+        Get-RunningDistros
+    }
+)
 if ($distros.Count -eq 0) {
-    Show-Guidance "No running WSL distros" @(
+    if (-not $Print) {
+        Show-DistroChooserWindowForNewSession
+    }
+
+    Open-Guidance "No running WSL distros" @(
         "tmux-wt found installed WSL distro(s), but none are currently running.",
         "",
-        "Start one with:",
+        "Create one manually:",
         "",
-        "wsl -d $($installedDistros[0])",
-        "",
-        "Then start tmux:",
-        "",
-        "tmux"
+        "wsl -d $($installedDistros[0]) -- tmux"
     )
 }
 
@@ -607,14 +776,14 @@ foreach ($d in $distros) {
 }
 
 if ($found -eq 0) {
-    Show-Guidance "No running tmux sessions" @(
+    if (-not $Print) {
+        Show-DistroChooserWindowForNewSession
+    }
+
+    Open-Guidance "No running tmux sessions" @(
         "tmux-wt found running WSL distro(s), but no running tmux sessions.",
         "",
-        "Create one from the tmux-wt dropdown:",
-        "",
-        "tmux-wt: <distro>/new session",
-        "",
-        "Or create one manually:",
+        "Create one manually:",
         "",
         "wsl -d $($distros[0]) -- tmux"
     )
